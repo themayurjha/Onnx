@@ -1,0 +1,100 @@
+import onnx
+
+# Ops that preserve element values 1:1 (same data, different view/dtype)
+PASSTHRU = {
+    "Cast", "Identity", "Reshape", "Squeeze", "Unsqueeze", "Flatten"
+}
+
+def _producer_map(graph):
+    out_to_node = {}
+    for n in graph.node:
+        for o in n.output:
+            out_to_node[o] = n
+    return out_to_node
+
+def _strip_passthru(out_to_node, t):
+    # Walk upstream through chains of "view-only" ops
+    seen = set()
+    while t in out_to_node:
+        n = out_to_node[t]
+        if n.op_type not in PASSTHRU:
+            break
+        # all these ops have exactly one "data" input at index 0
+        t = n.input[0]
+        if t in seen:  # safety
+            break
+        seen.add(t)
+    return t
+
+def _is_initializer(graph, name):
+    return any(init.name == name for init in graph.initializer)
+
+def contains_rmsnorm_pattern(model_path):
+    m = onnx.load(model_path)
+    g = m.graph
+
+    # Fast path: the op is present unexpanded
+    if any(n.op_type == "RMSNormalization" for n in g.node):
+        return True
+
+    out_to_node = _producer_map(g)
+
+    for n in g.node:
+        if n.op_type != "Div":
+            continue
+
+        num = _strip_passthru(out_to_node, n.input[0])
+        den = _strip_passthru(out_to_node, n.input[1])
+
+        # denom should be Sqrt(Add(ReduceMean(Mul(x,x)), eps))
+        if den not in out_to_node or out_to_node[den].op_type != "Sqrt":
+            continue
+        sqrt = out_to_node[den]
+
+        add_in = _strip_passthru(out_to_node, sqrt.input[0])
+        if add_in not in out_to_node or out_to_node[add_in].op_type != "Add":
+            continue
+        add = out_to_node[add_in]
+
+        # identify which add input is rmean(...) and which is eps const
+        rmean_node = None
+        eps_tensor = None
+        for t in add.input:
+            t0 = _strip_passthru(out_to_node, t)
+            if t0 in out_to_node and out_to_node[t0].op_type == "ReduceMean":
+                rmean_node = out_to_node[t0]
+            elif _is_initializer(g, t):
+                eps_tensor = t
+        if rmean_node is None or eps_tensor is None:
+            continue
+
+        mul_in = _strip_passthru(out_to_node, rmean_node.input[0])
+        if mul_in not in out_to_node or out_to_node[mul_in].op_type != "Mul":
+            continue
+        mul = out_to_node[mul_in]
+
+        x1 = _strip_passthru(out_to_node, mul.input[0])
+        x2 = _strip_passthru(out_to_node, mul.input[1])
+        if x1 != x2:
+            continue  # not X*X
+
+        # numerator should be the same lineage as X
+        if _strip_passthru(out_to_node, num) != x1:
+            continue
+
+        # Optional: look for following Mul with "scale" (allow passthrough too)
+        div_out = n.output[0]
+        scale_mul = None
+        for user in g.node:
+            if div_out in user.input and user.op_type == "Mul":
+                # the other input should be a (broadcastable) initializer
+                other = [t for t in user.input if t != div_out][0]
+                if _is_initializer(g, other):
+                    scale_mul = user
+                    break
+        # If you want to REQUIRE presence of scale, uncomment:
+        # if scale_mul is None: continue
+
+        return True
+
+    return False
